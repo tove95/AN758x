@@ -1,10 +1,10 @@
-name: Build OpenONU Firmware (UBI .itb)
+name: Build OpenONU AN758x Firmware (Selectable Device & Kernel)
 
 on:
   workflow_dispatch:
     inputs:
-      profile:
-        description: '选择要编译的机型 Profile（默认 fiberhome_hg5585f-cu）'
+      device:
+        description: '选择要编译的机型 (Device profile)'
         required: true
         default: 'fiberhome_hg5585f-cu'
         type: choice
@@ -15,77 +15,39 @@ on:
           - fiberhome_hg5585f-ct-usb-sfp
           - fiberhome_hg5382a
           - fiberhome_an4475-g2
-          - fiberhome_hg5580a-ubi
           - nokia_xg-040g-md-ubi
           - nokia_xg-040g-md-ubi-usb-sfp
           - nokia_xg-040g-tf-ubi
-          - nokia_xg-040g-mf-ubi
           - gemtek_xg2010g
           - znxt_zn504xg-d
           - znxt_zn515xg-d
           - unionman_ung00a
           - h3c_hm2004-du
-          - all-an7581
-          - all
+          - nokia_xg-040g-mf-ubi
+          - fiberhome_hg5580a-ubi
       kernel:
-        description: '选择 Linux 内核版本'
+        description: '选择内核版本 (Kernel): 7.4-rc6 为测试前沿版, 6.18.66 为 LTS 稳定版'
         required: true
         default: '7.4-rc6'
         type: choice
         options:
-          - 7.4-rc6
-          - 6.18.66-lts
+          - '7.4-rc6'
+          - '6.18.66'
 
 concurrency:
-  group: build-firmware-${{ github.ref }}
+  group: build-firmware-${{ github.ref }}-${{ inputs.device }}-${{ inputs.kernel }}
   cancel-in-progress: true
 
 jobs:
-  prepare:
-    name: Resolve Target Matrix
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
-    steps:
-      - name: Generate build matrix from selection
-        id: set-matrix
-        run: |
-          PROFILE="${{ inputs.profile }}"
-          AN7581_ALL="nokia_xg-040g-md-ubi nokia_xg-040g-md-ubi-usb-sfp nokia_xg-040g-tf-ubi gemtek_xg2010g fiberhome_hg5382a fiberhome_hg5585f-ct fiberhome_hg5585f-cu fiberhome_hg5585f-ct-usb-sfp fiberhome_hg5585f-cu-usb-sfp fiberhome_an4475-g2 znxt_zn504xg-d znxt_zn515xg-d unionman_ung00a h3c_hm2004-du"
-          AN7583_ALL="nokia_xg-040g-mf-ubi fiberhome_hg5580a-ubi"
-
-          case "$PROFILE" in
-            all)
-              MATRIX=$(jq -nc --arg d1 "$AN7581_ALL" --arg d2 "$AN7583_ALL" \
-                '[{"name":"AN7581","artifact":"an7581","subtarget":"an7581","devices":$d1},{"name":"AN7583","artifact":"an7583","subtarget":"an7583","devices":$d2}]')
-              ;;
-            all-an7581)
-              MATRIX=$(jq -nc --arg d1 "$AN7581_ALL" \
-                '[{"name":"AN7581","artifact":"an7581","subtarget":"an7581","devices":$d1}]')
-              ;;
-            nokia_xg-040g-mf-ubi|fiberhome_hg5580a-ubi)
-              MATRIX=$(jq -nc --arg p "$PROFILE" \
-                '[{"name":$p,"artifact":("an7583-" + $p),"subtarget":"an7583","devices":$p}]')
-              ;;
-            *)
-              MATRIX=$(jq -nc --arg p "$PROFILE" \
-                '[{"name":$p,"artifact":("an7581-" + $p),"subtarget":"an7581","devices":$p}]')
-              ;;
-          esac
-
-          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
-          echo "Resolved matrix: $MATRIX"
-
   build:
-    name: Build ${{ matrix.name }} (Linux ${{ inputs.kernel }})
-    needs: prepare
+    name: Build ${{ inputs.device }} (${{ inputs.kernel }})
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
-
     steps:
+      - name: Show selected options
+        run: |
+          echo "Device  = ${{ inputs.device }}"
+          echo "Kernel  = ${{ inputs.kernel }}"
+
       - name: Free disk space on runner
         run: |
           df -h
@@ -95,13 +57,23 @@ jobs:
             /usr/local/lib/android \
             /usr/local/share/boost \
             /opt/hostedtoolcache/CodeQL \
-            /usr/share/powershell \
-            /usr/share/chromium
+            /usr/local/share/powershell \
+            /usr/local/share/chromium
           sudo docker image prune --all --force || true
           df -h
 
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      - name: Resolve target subtarget from selected device
+        run: |
+          case "${{ inputs.device }}" in
+            nokia_xg-040g-mf-ubi|fiberhome_hg5580a-ubi)
+              echo "SUBTARGET=an7583" >> "$GITHUB_ENV" ;;
+            *)
+              echo "SUBTARGET=an7581" >> "$GITHUB_ENV" ;;
+          esac
+          echo "Resolved subtarget: $(grep '^SUBTARGET=' "$GITHUB_ENV" | cut -d= -f2)"
 
       - name: Install build dependencies (OpenWrt + Clang/LLVM + BTF)
         run: |
@@ -125,58 +97,76 @@ jobs:
             sed -i 's/download-ci-llvm=true/download-ci-llvm=if-unchanged/g' feeds/packages/lang/rust/Makefile
           fi
 
-      - name: Configure target (Linux ${{ inputs.kernel }} UBI .itb only, skip U-Boot)
+      - name: Configure single-profile target (selectable kernel, skip U-Boot)
         run: |
+          DEVICE="${{ inputs.device }}"
+          KERNEL="${{ inputs.kernel }}"
+
           # Strip U-Boot ARTIFACTS in runner workspace only
           sed -i '/^[[:space:]]*ARTIFACT\//d; /^[[:space:]]*ARTIFACTS[[:space:]]*:=/d' \
-            "target/linux/airoha/image/${{ matrix.subtarget }}.mk"
+            "target/linux/airoha/image/${SUBTARGET}.mk"
 
-          # Generate .config with isolated per-device rootfs
+          # Generate .config for the selected device only.
+          # common.config 关闭 dae 及 CONFIG_BPF_TOOLCHAIN（避免源码编译 LLVM 工具链）。
+          # kernel-7.4.config 仅在选择 7.4-rc6 时叠加（内含 CONFIG_TESTING_KERNEL=y）。
           {
             echo "CONFIG_TARGET_airoha=y"
-            echo "CONFIG_TARGET_airoha_${{ matrix.subtarget }}=y"
+            echo "CONFIG_TARGET_airoha_${SUBTARGET}=y"
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
             echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
             echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
             echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
-            for dev in ${{ matrix.devices }}; do
-              echo "CONFIG_TARGET_DEVICE_airoha_${{ matrix.subtarget }}_DEVICE_${dev}=y"
-              echo "CONFIG_TARGET_DEVICE_PACKAGES_airoha_${{ matrix.subtarget }}_DEVICE_${dev}=\"\""
-            done
+            echo "CONFIG_TARGET_DEVICE_airoha_${SUBTARGET}_DEVICE_${DEVICE}=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_airoha_${SUBTARGET}_DEVICE_${DEVICE}=\"\""
             cat configs/common.config
-            if [ "${{ inputs.kernel }}" = "7.4-rc6" ]; then
+            if [ "${KERNEL}" = "7.4-rc6" ]; then
               cat configs/kernel-7.4.config
             fi
           } > .config
 
           make defconfig
+
           # Disable uboot-airoha & TFA packages while keeping uboot-envtools intact
           sed -i -E 's/^(CONFIG_PACKAGE_(uboot-airoha|arm-trusted-firmware|trusted-firmware-a)[^=]*)=.*/# \1 is not set/' .config
           make defconfig
 
-          # Hard assertions before spending build time
-          if [ "${{ inputs.kernel }}" = "7.4-rc6" ]; then
-            grep -q '^CONFIG_TESTING_KERNEL=y$' .config
-          else
-            ! grep -q '^CONFIG_TESTING_KERNEL=y$' .config
+          # 关键：dae 已移除，显式关闭 CONFIG_BPF_TOOLCHAIN，跳过耗时的 LLVM 工具链源码编译
+          sed -i -E 's/^CONFIG_BPF_TOOLCHAIN=.*/# CONFIG_BPF_TOOLCHAIN is not set/' .config
+          grep -q '^# CONFIG_BPF_TOOLCHAIN is not set$' .config || echo '# CONFIG_BPF_TOOLCHAIN is not set' >> .config
+          make defconfig
+          # 若仍被依赖重新打开，最后再强制关闭（不再 defconfig）
+          if grep -q '^CONFIG_BPF_TOOLCHAIN=y$' .config; then
+            sed -i 's/^CONFIG_BPF_TOOLCHAIN=y/# CONFIG_BPF_TOOLCHAIN is not set/' .config
           fi
+
+          # Hard assertions before spending build time
           grep -q '^CONFIG_TARGET_MULTI_PROFILE=y$' .config
           grep -q '^CONFIG_TARGET_PER_DEVICE_ROOTFS=y$' .config
-          for dev in ${{ matrix.devices }}; do
-            grep -q "^CONFIG_TARGET_DEVICE_airoha_${{ matrix.subtarget }}_DEVICE_${dev}=y$" .config
-          done
+          grep -q "^CONFIG_TARGET_DEVICE_airoha_${SUBTARGET}_DEVICE_${DEVICE}=y$" .config
 
-          echo "=== Verified enabled profiles ==="
-          grep "^CONFIG_TARGET_DEVICE_airoha_${{ matrix.subtarget }}_DEVICE_.*=y$" .config
-          echo "=== Verified key options ==="
-          grep -E '^(CONFIG_TESTING_KERNEL|CONFIG_BPF_TOOLCHAIN|CONFIG_KERNEL_DEBUG_INFO_BTF|CONFIG_PACKAGE_dae=|CONFIG_PACKAGE_samba4-server=|CONFIG_PACKAGE_tailscale=|CONFIG_PACKAGE_uboot|CONFIG_PACKAGE_.*trusted-firmware)' .config || true
+          if [ "${KERNEL}" = "7.4-rc6" ]; then
+            grep -q '^CONFIG_TESTING_KERNEL=y$' .config || { echo "ERROR: 7.4-rc6 kernel not selected"; exit 1; }
+          else
+            if grep -q '^CONFIG_TESTING_KERNEL=y$' .config; then
+              echo "ERROR: 期望 6.18.66 LTS，但 CONFIG_TESTING_KERNEL=y 仍被启用"; exit 1
+            fi
+          fi
+
+          # dae 与 BPF 工具链必须处于关闭状态
+          if grep -q '^CONFIG_PACKAGE_dae=y$' .config; then echo "ERROR: CONFIG_PACKAGE_dae 仍被启用"; exit 1; fi
+          if grep -q '^CONFIG_BPF_TOOLCHAIN=y$' .config; then echo "ERROR: CONFIG_BPF_TOOLCHAIN 仍被启用，将触发 LLVM 工具链编译"; exit 1; fi
+
+          echo "=== Selected device profile ==="
+          grep "^CONFIG_TARGET_DEVICE_airoha_${SUBTARGET}_DEVICE_.*=y$" .config
+          echo "=== Kernel / BPF / dae key options ==="
+          grep -E '^(CONFIG_TESTING_KERNEL|# CONFIG_BPF_TOOLCHAIN|CONFIG_BPF_TOOLCHAIN|CONFIG_KERNEL_DEBUG_INFO_BTF|CONFIG_PACKAGE_dae)' .config || true
 
       - name: Download source packages
         run: |
           make download -j8 || make download -j1 V=s
           find dl -size -1024c -exec ls -l {} \;
 
-      - name: Compile firmware (Linux ${{ inputs.kernel }})
+      - name: Compile firmware (${{ inputs.device }} / ${{ inputs.kernel }})
         run: |
           env -u CI -u GITHUB_ACTIONS make -j$(nproc) || env -u CI -u GITHUB_ACTIONS make -j1 V=s
           df -h
@@ -184,24 +174,33 @@ jobs:
       - name: Collect .itb UBI firmware images
         run: |
           mkdir -p release_out
-          find "bin/targets/airoha/${{ matrix.subtarget }}" -maxdepth 1 -type f -name '*.itb' -exec cp -v {} release_out/ \;
+          find "bin/targets/airoha/${SUBTARGET}" -maxdepth 1 -type f -name '*.itb' -exec cp -v {} release_out/ \;
           ls -lh release_out/
           test -n "$(ls -A release_out/*.itb 2>/dev/null)"
 
       - name: Upload .itb firmware artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: firmware-${{ matrix.artifact }}-${{ inputs.kernel }}
+          name: firmware-${{ inputs.device }}-${{ inputs.kernel }}
           path: release_out/*.itb
           retention-days: 7
 
   release:
-    name: Publish GitHub Release (${{ inputs.profile }} / ${{ inputs.kernel }})
+    name: Publish GitHub Release (${{ inputs.device }} / ${{ inputs.kernel }})
     needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - name: Resolve target subtarget from selected device
+        run: |
+          case "${{ inputs.device }}" in
+            nokia_xg-040g-mf-ubi|fiberhome_hg5580a-ubi)
+              echo "SUBTARGET=an7583" >> "$GITHUB_ENV" ;;
+            *)
+              echo "SUBTARGET=an7581" >> "$GITHUB_ENV" ;;
+          esac
+
       - name: Download built .itb firmware
         uses: actions/download-artifact@v6
         with:
@@ -221,18 +220,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v$(date -u +%Y%m%d)-r${{ github.run_number }}"
-          TITLE="OpenONU [${{ inputs.profile }}] (Linux ${{ inputs.kernel }} UBI .itb) - $(date -u +%Y-%m-%d)"
-          cat << 'NOTES' > release_notes.md
+          TITLE="OpenONU ${{ inputs.device }} (${{ inputs.kernel }}) - $(date -u +%Y-%m-%d)"
+          cat << NOTES > release_notes.md
           ### OpenONU Firmware Build Summary
-          - **Selected Target**: `${{ inputs.profile }}`
-          - **Kernel**: Linux `${{ inputs.kernel }}`
-          - **Format**: UBI FIT `.itb` (`sysupgrade.itb` and `recovery.itb`, U-Boot build skipped)
+          - **Device**: ${{ inputs.device }} (`airoha/${SUBTARGET}`)
+          - **Kernel**: ${{ inputs.kernel }}
+          - **Format**: UBI FIT \`.itb\` (\`sysupgrade.itb\` and \`recovery.itb\`, U-Boot build skipped)
+          - **Note**: dae 与本项目默认关闭 \`CONFIG_BPF_TOOLCHAIN\`，不编译 LLVM 工具链
 
-          > **Note**: Always back up vendor calibration partitions (`factory` / `bosa` / `ri` / `reservearea`) and verify `SHA256SUMS.txt` before flashing.
+          > Always back up vendor calibration partitions (\`factory\` / \`bosa\` / \`ri\` / \`reservearea\`) and verify \`SHA256SUMS.txt\` before flashing.
           NOTES
           gh release create "$TAG" release_assets/* \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "$TITLE" \
             --notes-file release_notes.md
-
