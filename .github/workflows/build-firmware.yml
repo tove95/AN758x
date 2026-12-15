@@ -42,6 +42,9 @@ jobs:
   build:
     name: Build ${{ inputs.device }} (${{ inputs.kernel }})
     runs-on: ubuntu-24.04
+    env:
+      # ccache 目录固定到 workspace 下的 .ccache，便于 actions/cache 跨次复用编译产物
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
     steps:
       - name: Show selected options
         run: |
@@ -83,7 +86,7 @@ jobs:
             libncurses-dev libssl-dev libelf-dev libdw-dev libzstd-dev zlib1g-dev \
             python3-dev python3-setuptools python3-pyelftools swig rsync unzip \
             wget curl file time xsltproc zstd xz-utils cmake ninja-build pkg-config \
-            cpio bc kmod libgnutls28-dev uuid-dev
+            cpio bc kmod libgnutls28-dev uuid-dev ccache
           clang --version
           pahole --version || true
 
@@ -96,6 +99,34 @@ jobs:
           if [ -f feeds/packages/lang/rust/Makefile ]; then
             sed -i 's/download-ci-llvm=true/download-ci-llvm=if-unchanged/g' feeds/packages/lang/rust/Makefile
           fi
+
+      - name: Restore OpenWrt source packages cache (dl)
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: openwrt-dl-v1-${{ inputs.kernel }}-${{ hashFiles('configs/common.config', 'configs/kernel-7.4.config') }}
+          restore-keys: |
+            openwrt-dl-v1-${{ inputs.kernel }}-
+            openwrt-dl-v1-
+
+      - name: Restore host & cross toolchain cache (staging_dir + ccache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+            .ccache
+          key: openwrt-toolchain-v1-${{ env.SUBTARGET }}-${{ inputs.kernel }}-${{ hashFiles('configs/common.config', 'configs/kernel-7.4.config', '.github/workflows/build-firmware.yml') }}
+          restore-keys: |
+            openwrt-toolchain-v1-${{ env.SUBTARGET }}-${{ inputs.kernel }}-
+            openwrt-toolchain-v1-${{ env.SUBTARGET }}-
+            openwrt-toolchain-v1-
+
+      - name: Cache restore summary
+        run: |
+          echo "== dl 源码包目录 =="; du -sh dl 2>/dev/null || echo "(空, 首次构建)"
+          echo "== staging_dir 工具链 =="; ls -1 staging_dir 2>/dev/null | tr '\n' ' '; echo
+          echo "== ccache 统计 =="; ccache -s 2>/dev/null | grep -iE 'cache size|hit rate|hits' || echo "(无 ccache, 首次构建)"
 
       - name: Configure single-profile target (selectable kernel, skip U-Boot)
         run: |
@@ -118,6 +149,7 @@ jobs:
             echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
             echo "CONFIG_TARGET_DEVICE_airoha_${SUBTARGET}_DEVICE_${DEVICE}=y"
             echo "CONFIG_TARGET_DEVICE_PACKAGES_airoha_${SUBTARGET}_DEVICE_${DEVICE}=\"\""
+            echo "CONFIG_CCACHE=y"
             cat configs/common.config
             if [ "${KERNEL}" = "7.4-rc6" ]; then
               cat configs/kernel-7.4.config
