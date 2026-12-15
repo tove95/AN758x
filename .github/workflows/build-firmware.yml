@@ -1,44 +1,88 @@
-name: Build OpenONU AN7581 & AN7583 Firmware (Linux 7.4 UBI .itb)
+name: Build OpenONU Firmware (UBI .itb)
 
 on:
   workflow_dispatch:
+    inputs:
+      profile:
+        description: '选择要编译的机型 Profile（默认 fiberhome_hg5585f-cu）'
+        required: true
+        default: 'fiberhome_hg5585f-cu'
+        type: choice
+        options:
+          - fiberhome_hg5585f-cu
+          - fiberhome_hg5585f-ct
+          - fiberhome_hg5585f-cu-usb-sfp
+          - fiberhome_hg5585f-ct-usb-sfp
+          - fiberhome_hg5382a
+          - fiberhome_an4475-g2
+          - fiberhome_hg5580a-ubi
+          - nokia_xg-040g-md-ubi
+          - nokia_xg-040g-md-ubi-usb-sfp
+          - nokia_xg-040g-tf-ubi
+          - nokia_xg-040g-mf-ubi
+          - gemtek_xg2010g
+          - znxt_zn504xg-d
+          - znxt_zn515xg-d
+          - unionman_ung00a
+          - h3c_hm2004-du
+          - all-an7581
+          - all
+      kernel:
+        description: '选择 Linux 内核版本'
+        required: true
+        default: '7.4-rc6'
+        type: choice
+        options:
+          - 7.4-rc6
+          - 6.18.66-lts
 
 concurrency:
   group: build-firmware-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  prepare:
+    name: Resolve Target Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Generate build matrix from selection
+        id: set-matrix
+        run: |
+          PROFILE="${{ inputs.profile }}"
+          AN7581_ALL="nokia_xg-040g-md-ubi nokia_xg-040g-md-ubi-usb-sfp nokia_xg-040g-tf-ubi gemtek_xg2010g fiberhome_hg5382a fiberhome_hg5585f-ct fiberhome_hg5585f-cu fiberhome_hg5585f-ct-usb-sfp fiberhome_hg5585f-cu-usb-sfp fiberhome_an4475-g2 znxt_zn504xg-d znxt_zn515xg-d unionman_ung00a h3c_hm2004-du"
+          AN7583_ALL="nokia_xg-040g-mf-ubi fiberhome_hg5580a-ubi"
+
+          case "$PROFILE" in
+            all)
+              MATRIX=$(jq -nc --arg d1 "$AN7581_ALL" --arg d2 "$AN7583_ALL" \
+                '[{"name":"AN7581","artifact":"an7581","subtarget":"an7581","devices":$d1},{"name":"AN7583","artifact":"an7583","subtarget":"an7583","devices":$d2}]')
+              ;;
+            all-an7581)
+              MATRIX=$(jq -nc --arg d1 "$AN7581_ALL" \
+                '[{"name":"AN7581","artifact":"an7581","subtarget":"an7581","devices":$d1}]')
+              ;;
+            nokia_xg-040g-mf-ubi|fiberhome_hg5580a-ubi)
+              MATRIX=$(jq -nc --arg p "$PROFILE" \
+                '[{"name":$p,"artifact":("an7583-" + $p),"subtarget":"an7583","devices":$p}]')
+              ;;
+            *)
+              MATRIX=$(jq -nc --arg p "$PROFILE" \
+                '[{"name":$p,"artifact":("an7581-" + $p),"subtarget":"an7581","devices":$p}]')
+              ;;
+          esac
+
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "Resolved matrix: $MATRIX"
+
   build:
-    name: Build ${{ matrix.name }} Fleet (Linux 7.4 .itb)
+    name: Build ${{ matrix.name }} (Linux ${{ inputs.kernel }})
+    needs: prepare
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: AN7581
-            artifact: an7581
-            subtarget: an7581
-            devices: >-
-              nokia_xg-040g-md-ubi
-              nokia_xg-040g-md-ubi-usb-sfp
-              nokia_xg-040g-tf-ubi
-              gemtek_xg2010g
-              fiberhome_hg5382a
-              fiberhome_hg5585f-ct
-              fiberhome_hg5585f-cu
-              fiberhome_hg5585f-ct-usb-sfp
-              fiberhome_hg5585f-cu-usb-sfp
-              fiberhome_an4475-g2
-              znxt_zn504xg-d
-              znxt_zn515xg-d
-              unionman_ung00a
-              h3c_hm2004-du
-          - name: AN7583
-            artifact: an7583
-            subtarget: an7583
-            devices: >-
-              nokia_xg-040g-mf-ubi
-              fiberhome_hg5580a-ubi
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Free disk space on runner
@@ -50,8 +94,8 @@ jobs:
             /usr/local/lib/android \
             /usr/local/share/boost \
             /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/powershell \
-            /usr/local/share/chromium
+            /usr/share/powershell \
+            /usr/share/chromium
           sudo docker image prune --all --force || true
           df -h
 
@@ -80,13 +124,13 @@ jobs:
             sed -i 's/download-ci-llvm=true/download-ci-llvm=if-unchanged/g' feeds/packages/lang/rust/Makefile
           fi
 
-      - name: Configure multi-profile target (Linux 7.4 UBI .itb only, skip U-Boot)
+      - name: Configure target (Linux ${{ inputs.kernel }} UBI .itb only, skip U-Boot)
         run: |
           # Strip U-Boot ARTIFACTS in runner workspace only
           sed -i '/^[[:space:]]*ARTIFACT\//d; /^[[:space:]]*ARTIFACTS[[:space:]]*:=/d' \
             "target/linux/airoha/image/${{ matrix.subtarget }}.mk"
 
-          # Generate multi-profile .config with isolated per-device rootfs
+          # Generate .config with isolated per-device rootfs
           {
             echo "CONFIG_TARGET_airoha=y"
             echo "CONFIG_TARGET_airoha_${{ matrix.subtarget }}=y"
@@ -99,7 +143,9 @@ jobs:
               echo "CONFIG_TARGET_DEVICE_PACKAGES_airoha_${{ matrix.subtarget }}_DEVICE_${dev}=\"\""
             done
             cat configs/common.config
-            cat configs/kernel-7.4.config
+            if [ "${{ inputs.kernel }}" = "7.4-rc6" ]; then
+              cat configs/kernel-7.4.config
+            fi
           } > .config
 
           make defconfig
@@ -108,7 +154,11 @@ jobs:
           make defconfig
 
           # Hard assertions before spending build time
-          grep -q '^CONFIG_TESTING_KERNEL=y$' .config
+          if [ "${{ inputs.kernel }}" = "7.4-rc6" ]; then
+            grep -q '^CONFIG_TESTING_KERNEL=y$' .config
+          else
+            ! grep -q '^CONFIG_TESTING_KERNEL=y$' .config
+          fi
           grep -q '^CONFIG_TARGET_MULTI_PROFILE=y$' .config
           grep -q '^CONFIG_TARGET_PER_DEVICE_ROOTFS=y$' .config
           for dev in ${{ matrix.devices }}; do
@@ -125,7 +175,7 @@ jobs:
           make download -j8 || make download -j1 V=s
           find dl -size -1024c -exec ls -l {} \;
 
-      - name: Compile firmware fleet (Linux 7.4)
+      - name: Compile firmware (Linux ${{ inputs.kernel }})
         run: |
           env -u CI -u GITHUB_ACTIONS make -j$(nproc) || env -u CI -u GITHUB_ACTIONS make -j1 V=s
           df -h
@@ -140,12 +190,12 @@ jobs:
       - name: Upload .itb firmware artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: firmware-${{ matrix.artifact }}
+          name: firmware-${{ matrix.artifact }}-${{ inputs.kernel }}
           path: release_out/*.itb
           retention-days: 7
 
   release:
-    name: Publish GitHub Release (All AN7581 & AN7583 .itb)
+    name: Publish GitHub Release (${{ inputs.profile }} / ${{ inputs.kernel }})
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -170,28 +220,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v$(date -u +%Y%m%d)-r${{ github.run_number }}"
-          TITLE="OpenONU AN7581 & AN7583 Fleet (Linux 7.4 UBI .itb) - $(date -u +%Y-%m-%d)"
+          TITLE="OpenONU [${{ inputs.profile }}] (Linux ${{ inputs.kernel }} UBI .itb) - $(date -u +%Y-%m-%d)"
           cat << 'NOTES' > release_notes.md
           ### OpenONU Firmware Build Summary
-          - **Kernel**: Linux 7.4 (`CONFIG_TESTING_KERNEL=y`)
+          - **Selected Target**: `${{ inputs.profile }}`
+          - **Kernel**: Linux `${{ inputs.kernel }}`
           - **Format**: UBI FIT `.itb` (`sysupgrade.itb` and `recovery.itb`, U-Boot build skipped)
-          - **Features**: PON Stack, DAE eBPF/BTF, FullCone NAT, USB 3.0 + Samba 4, WireGuard, Tailscale, OpenONU LuCI Theme (Default) + Simplified Chinese
-
-          ### Supported Targets
-          #### AN7581 (`airoha/an7581`)
-          - Nokia XG-040G-MD (`nokia_xg-040g-md-ubi` & `nokia_xg-040g-md-ubi-usb-sfp`)
-          - Nokia XG-040G-TF (`nokia_xg-040g-tf-ubi`)
-          - Gemtek XG2010G (`gemtek_xg2010g`)
-          - FiberHome HG5382A (`fiberhome_hg5382a`)
-          - FiberHome HG5585F CT/CU (`fiberhome_hg5585f-ct`, `fiberhome_hg5585f-cu`, and `-usb-sfp` variants)
-          - FiberHome AN4475-G2 (`fiberhome_an4475-g2`)
-          - ZNXT ZN504XG-D (`znxt_zn504xg-d`) & ZN515XG-D (`znxt_zn515xg-d`)
-          - UnionMan UNG00A (`unionman_ung00a`)
-          - H3C HM2004-DU (`h3c_hm2004-du`)
-
-          #### AN7583 (`airoha/an7583`)
-          - Nokia XG-040G-MF (`nokia_xg-040g-mf-ubi`)
-          - FiberHome HG5580A / HG5380A (`fiberhome_hg5580a-ubi`)
 
           > **Note**: Always back up vendor calibration partitions (`factory` / `bosa` / `ri` / `reservearea`) and verify `SHA256SUMS.txt` before flashing.
           NOTES
@@ -200,3 +234,4 @@ jobs:
             --target "${{ github.sha }}" \
             --title "$TITLE" \
             --notes-file release_notes.md
+
