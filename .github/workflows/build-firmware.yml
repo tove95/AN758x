@@ -101,10 +101,10 @@ jobs:
             sed -i 's/download-ci-llvm=true/download-ci-llvm=if-unchanged/g' feeds/packages/lang/rust/Makefile
           fi
           
-      - name: Add luci-app-homeproxy package
-        run: |
-          git clone --depth 1 https://github.com/immortalwrt/homeproxy.git package/luci-app-homeproxy
-          ls -l package/luci-app-homeproxy
+#       - name: Add luci-app-homeproxy package
+#         run: |
+#           git clone --depth 1 https://github.com/immortalwrt/homeproxy.git package/luci-app-homeproxy
+#          ls -l package/luci-app-homeproxy
 
       - name: Restore OpenWrt source packages cache (dl)
         uses: actions/cache@v4
